@@ -2,7 +2,18 @@ package ru.voxys.sdk
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 
 @Serializable
 data class RegisterClientRequest(
@@ -24,7 +35,9 @@ data class RegisterClientRequest(
 
 @Serializable
 data class ClientDto(
+    @Serializable(with = FlexibleLongSerializer::class)
     val id: Long,
+    val token: String? = null,
     val transport: String? = null,
     val phone: String? = null,
     val name: String? = null,
@@ -42,6 +55,27 @@ data class ClientDto(
     // У них в ответе иногда приходит [] вместо {}, поэтому JsonElement безопаснее.
     val attributes: JsonElement? = null
 )
+
+object FlexibleLongSerializer : KSerializer<Long> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("FlexibleLongSerializer", PrimitiveKind.LONG)
+
+    override fun serialize(encoder: Encoder, value: Long) {
+        encoder.encodeLong(value)
+    }
+
+    override fun deserialize(decoder: Decoder): Long {
+        val jsonDecoder = decoder as? JsonDecoder
+        val jsonElement = jsonDecoder?.decodeJsonElement()
+
+        if (jsonElement is JsonPrimitive) {
+            jsonElement.longOrNull?.let { return it }
+            jsonElement.contentOrNull?.trim()?.toLongOrNull()?.let { return it }
+        }
+
+        return decoder.decodeLong()
+    }
+}
 
 @Serializable
 data class SendMessageRequest(

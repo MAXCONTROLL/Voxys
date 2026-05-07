@@ -36,4 +36,5 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3")
 
     implementation("com.microsoft.signalr:signalr:7.0.0")
+    implementation("com.squareup.okhttp3:logging-interceptor:4.12.0")
 }

@@ -1,15 +1,19 @@
 *.iml
 .gradle
+/.kotlin/
 /local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
+/.idea/
 .DS_Store
 /build
 /captures
 .externalNativeBuild
 .cxx
 local.properties
+
+# Local debug artifacts in repository root
+/*.txt
+/*.json
+/-H
+
+# Manual HTTP/auth debug dumps (not used by Gradle or runtime)
+/sdk/**/*.txt
