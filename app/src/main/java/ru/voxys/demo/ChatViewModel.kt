@@ -16,12 +16,22 @@ import kotlinx.coroutines.launch
 import ru.voxys.sdk.ChatMessageDto
 import ru.voxys.sdk.VoxysChatSdk
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 
 private const val LOG_TAG = "VoxysDemo"
 
 data class ChatUiState(
     val isLoading: Boolean = false,
+    /** Подгрузка более старых страниц истории (не стартовый bootstrap). */
+    val isLoadingOlderHistory: Boolean = false,
+    /** Есть ли смысл запрашивать ещё историю (размер последней страницы и наличие курсора `id` в ответе). */
+    val historyHasMore: Boolean = true,
+    /**
+     * Увеличивается только когда нужно промотать список к последним сообщениям
+     * (первый экран, отправка, realtime), не при пагинации вверх.
+     */
+    val scrollToLatestNonce: Long = 0L,
     val isRealtimeConnected: Boolean = false,
     val isOperatorTyping: Boolean = false,
     val lastSocketEvent: String? = null,
@@ -42,6 +52,8 @@ data class ChatUiMessage(
     val author: MessageAuthor,
     val text: String,
     val createdAt: String? = null,
+    /** Со стороны history/send: сообщение оператором прочитано (✓✓). Только для [MessageAuthor.Client]. */
+    val isReadOnServer: Boolean? = null,
     val status: MessageStatus = MessageStatus.Sent
 )
 
@@ -97,6 +109,8 @@ class ChatViewModel(
 ) : ViewModel() {
     private var typingResetJob: Job? = null
 
+    private val olderHistoryInFlight = AtomicBoolean(false)
+
     private val _uiState = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
@@ -122,6 +136,75 @@ class ChatViewModel(
     fun appendEmoji(emoji: String) {
         _uiState.update { state ->
             state.copy(draft = state.draft + emoji, isEmojiPanelVisible = false)
+        }
+    }
+
+    /**
+     * Вызывать из UI, когда пользователь доскроллил почти до самых старых сообщений
+     * ([reverseLayout]: визуально «верх» списка — большие индексы).
+     */
+    fun loadOlderHistoryIfNeeded() {
+        val s = _uiState.value
+        if (!s.historyHasMore || s.isLoadingOlderHistory || s.isLoading) return
+        if (!olderHistoryInFlight.compareAndSet(false, true)) return
+
+        viewModelScope.launch {
+            val messagesBeforeFetch = _uiState.value.messages
+                val cursorRequested = messagesBeforeFetch.oldestHistoryCursor()
+                try {
+                    _uiState.update { it.copy(isLoadingOlderHistory = true) }
+
+                if (cursorRequested == null) {
+                    Log.w(
+                        LOG_TAG,
+                        "Догрузка истории невозможна: у самого старого сообщения в UI нет serverId/messageId. Пагинация отключена."
+                    )
+                    _uiState.update { it.copy(historyHasMore = false) }
+                    return@launch
+                }
+
+                val batch = runCatching { sdk.loadHistoryPage(beforeCursor = cursorRequested) }
+                    .onFailure { error ->
+                        Log.e(LOG_TAG, "Older history page failed", error)
+                        _uiState.update {
+                            it.copy(lastError = error.message ?: "History load failed")
+                        }
+                    }
+                    .getOrDefault(emptyList())
+
+                if (batch.isEmpty()) {
+                    Log.d(LOG_TAG, "History older: cursor=$cursorRequested пустой ответ, пагинация остановлена.")
+                    _uiState.update { it.copy(historyHasMore = false) }
+                } else {
+                    val newInBatch = batch.count { dto ->
+                        !messagesBeforeFetch.alreadyHasServerMessage(dto)
+                    }
+                    logHistoryPageDiagnostics(
+                        phase = "older",
+                        historyCursor = cursorRequested,
+                        batch = batch,
+                        newInBatch = newInBatch,
+                        uiMessageCountBefore = messagesBeforeFetch.size
+                    )
+                    if (newInBatch == 0) {
+                        Log.w(
+                            LOG_TAG,
+                            "История: cursor=$cursorRequested вернула только уже известные сообщения " +
+                                "(проверьте семантику `Id` на бэкенде или формат ответа). Повторные запросы отключены."
+                        )
+                        _uiState.update { it.copy(historyHasMore = false) }
+                    } else {
+                        notifyServerReadReceipts(batch)
+                        mergeServerMessages(batch, scrollToLatest = false)
+                        if (batch.size < sdk.historyPageSize) {
+                            _uiState.update { it.copy(historyHasMore = false) }
+                        }
+                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isLoadingOlderHistory = false) }
+                olderHistoryInFlight.set(false)
+            }
         }
     }
 
@@ -157,13 +240,15 @@ class ChatViewModel(
         val pendingMessage = ChatUiMessage(
             author = MessageAuthor.Client,
             text = text,
+            isReadOnServer = null,
             status = MessageStatus.Sending
         )
 
         _uiState.update { state ->
             state.copy(
                 draft = "",
-                messages = state.messages + pendingMessage
+                messages = state.messages + pendingMessage,
+                scrollToLatestNonce = state.scrollToLatestNonce + 1
             )
         }
 
@@ -174,7 +259,8 @@ class ChatViewModel(
                 val ackMessage = mapServerMessage(serverMessage).copy(
                     localId = pendingMessage.localId,
                     author = MessageAuthor.Client,
-                    status = MessageStatus.Sent
+                    status = MessageStatus.Sent,
+                    isReadOnServer = serverMessage.isRead
                 )
 
                 _uiState.update { state ->
@@ -224,11 +310,25 @@ class ChatViewModel(
 
             _uiState.update { it.copy(currentClientId = activeClient.id) }
 
-            val history = runCatching { sdk.loadHistory() }
+            val history = runCatching { sdk.loadHistoryPage(beforeCursor = null) }
                 .onFailure { Log.e(LOG_TAG, "Initial history loading failed", it) }
                 .getOrDefault(emptyList())
 
-            mergeServerMessages(history)
+            val canPaginate = history.size >= sdk.historyPageSize && history.any { it.hasHistoryPaginationCursor() }
+            _uiState.update {
+                it.copy(historyHasMore = canPaginate)
+            }
+
+            logHistoryPageDiagnostics(
+                phase = "bootstrap",
+                historyCursor = null,
+                batch = history,
+                newInBatch = 0,
+                uiMessageCountBefore = 0
+            )
+
+            notifyServerReadReceipts(history)
+            mergeServerMessages(history, scrollToLatest = true)
             connectRealtime()
         }.onFailure { error ->
             Log.e(LOG_TAG, "Chat bootstrap failed", error)
@@ -255,7 +355,8 @@ class ChatViewModel(
             },
             onMessage = { incoming ->
                 viewModelScope.launch {
-                    mergeServerMessages(listOf(incoming))
+                    notifyServerReadReceipts(listOf(incoming))
+                    mergeServerMessages(listOf(incoming), scrollToLatest = true)
                 }
             },
             onTyping = {
@@ -278,7 +379,25 @@ class ChatViewModel(
         )
     }
 
-    private fun mergeServerMessages(serverMessages: List<ChatMessageDto>) {
+    /**
+     * Сообщает бэкенду, что сообщения оператора показаны клиенту (POST /widget/read).
+     */
+    private suspend fun notifyServerReadReceipts(messages: List<ChatMessageDto>) {
+        val ids = messages.mapNotNull { dto ->
+            if (dto.direction != 2) return@mapNotNull null
+            if (dto.isRead == true) return@mapNotNull null
+            dto.id?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        if (ids.isEmpty()) return
+
+        runCatching { sdk.markMessagesRead(ids) }
+            .onFailure { Log.w(LOG_TAG, "markMessagesRead failed", it) }
+    }
+
+    private fun mergeServerMessages(
+        serverMessages: List<ChatMessageDto>,
+        scrollToLatest: Boolean = true
+    ) {
         if (serverMessages.isEmpty()) return
 
         _uiState.update { state ->
@@ -292,13 +411,23 @@ class ChatViewModel(
 
                 if (existingIndex >= 0) {
                     val existing = merged[existingIndex]
-                    merged[existingIndex] = incoming.copy(localId = existing.localId)
+                    merged[existingIndex] = incoming.copy(
+                        localId = existing.localId,
+                        isReadOnServer = when {
+                            incoming.isReadOnServer == true || existing.isReadOnServer == true -> true
+                            incoming.isReadOnServer == false -> false
+                            else -> existing.isReadOnServer
+                        }
+                    )
                 } else {
                     merged.add(incoming)
                 }
             }
 
-            state.copy(messages = merged)
+            state.copy(
+                messages = merged,
+                scrollToLatestNonce = if (scrollToLatest) state.scrollToLatestNonce + 1 else state.scrollToLatestNonce
+            )
         }
     }
 
@@ -320,12 +449,14 @@ class ChatViewModel(
             )
         }
 
+        val isOurMessage = author == MessageAuthor.Client
         return ChatUiMessage(
             serverId = message.id,
             serverMessageId = message.messageId,
             author = author,
             text = text,
             createdAt = message.created,
+            isReadOnServer = if (isOurMessage) message.isRead else null,
             status = MessageStatus.Sent
         )
     }
@@ -349,6 +480,61 @@ class ChatViewModelFactory(
         throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
     }
 }
+
+private fun logHistoryPageDiagnostics(
+    phase: String,
+    historyCursor: String?,
+    batch: List<ChatMessageDto>,
+    newInBatch: Int,
+    uiMessageCountBefore: Int
+) {
+    val newInfo = if (phase == "bootstrap") {
+        "первая страница (все строки новые для пустого списка)"
+    } else {
+        "newInBatch=$newInBatch (0 = все id уже были в UI до запроса)"
+    }
+    val cursorPart = historyCursor?.let { "cursor=$it" } ?: "cursor=null"
+    Log.d(
+        LOG_TAG,
+        "History[$phase] $cursorPart uiMsgsBefore=$uiMessageCountBefore " +
+            "batchSize=${batch.size} $newInfo"
+    )
+    batch.forEachIndexed { idx, dto ->
+        val raw = dto.text.orEmpty().replace("\n", " ").trim()
+        val shortText = if (raw.length > 48) raw.take(48) + "…" else raw
+        Log.d(
+            LOG_TAG,
+            "History[$phase]   [$idx] id=${dto.id} messageId=${dto.messageId} dir=${dto.direction} " +
+                "created=${dto.created} text=$shortText"
+        )
+    }
+}
+
+/**
+ * Курсор для GET history `id`: предпочтительно числовой [ChatUiMessage.serverMessageId], иначе UUID/строка [ChatUiMessage.serverId].
+ */
+private fun List<ChatUiMessage>.oldestHistoryCursor(): String? {
+    if (isEmpty()) return null
+    val withCursor = filter { it.serverMessageId != null || !it.serverId.isNullOrBlank() }
+    if (withCursor.isEmpty()) return null
+    val oldest = withCursor.minWithOrNull(
+        compareBy<ChatUiMessage>(
+            { it.createdAt ?: "9999-12-31T23:59:59.999Z" },
+            { it.localId }
+        )
+    ) ?: return null
+    return oldest.serverMessageId?.toString()
+        ?: oldest.serverId?.trim()?.takeIf { it.isNotEmpty() }
+}
+
+private fun ChatMessageDto.hasHistoryPaginationCursor(): Boolean =
+    messageId != null || !id.isNullOrBlank()
+
+private fun List<ChatUiMessage>.alreadyHasServerMessage(dto: ChatMessageDto): Boolean =
+    any { current ->
+        (dto.messageId != null && current.serverMessageId == dto.messageId) ||
+            (dto.id?.trim().orEmpty().isNotEmpty() && current.serverId == dto.id)
+    }
 
 private fun List<ChatUiMessage>.replaceByLocalId(localId: String, updated: ChatUiMessage): List<ChatUiMessage> {
     val mutable = toMutableList()

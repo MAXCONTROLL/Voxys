@@ -18,14 +18,14 @@ import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
-import io.ktor.client.statement.request
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.delay
-import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -202,43 +202,64 @@ class VoxysApiClient(
         }.bodyOrExplainFailure()
     }
 
+    /**
+     * Помечает сообщения прочитанными (раздел «Передача информации о прочтении» в спецификации SDK).
+     * В PDF указан **GET** `/widget/read` с query и телом `{"messageIds":[...]}`; на `sdk.voxys.ru` рабочий контракт — **POST**,
+     * query `ProjectName`, `clientId`, тело — **JSON-массив** UUID (см. правки бэка), не объект с полем `messageIds`.
+     */
+    suspend fun markMessagesRead(clientId: Long, messageIds: List<String>) {
+        if (messageIds.isEmpty()) return
+
+        val payload = json.encodeToString(ListSerializer(String.serializer()), messageIds)
+        val response = httpClient.post("$apiBaseUrl/api/widget/read") {
+            parameter("ProjectName", config.projectName)
+            parameter("clientId", clientId.toString())
+            contentType(ContentType.Application.Json)
+            setBody(payload)
+        }
+
+        if (!response.status.isSuccess()) {
+            val bodyText = response.bodyAsText()
+            error(
+                "HTTP ${response.status.value} from ${response.call.request.url}. " +
+                    "Body: ${bodyText.take(400)}"
+            )
+        }
+    }
+
+    /**
+     * История: **GET** `/api/widget/history`.
+     * Query: `userId`, `projectName`, `count`, при догрузке — `id` (курсор: **messageId** числом или **UUID** сообщения, как в JSON-поле `id`).
+     * На **sdk.voxys.ru** запрос только с `userId` даёт **500**; рабочий вариант — **`userId` + `name`**
+     * (часто `name` совпадает с id клиента в строковом виде, либо отображаемое имя из сессии).
+     */
     suspend fun getHistory(
         clientId: Long,
         clientName: String?,
-        count: Int = 25
+        pageSize: Int? = null,
+        beforeCursor: String? = null
     ): List<ChatMessageDto> {
+        val count = pageSize ?: config.historyPageSize
+        require(count > 0) { "history page size must be positive, got $count" }
+
         val clientIdString = clientId.toString()
         val normalizedClientName = clientName
             ?.trim()
             ?.takeIf { it.isNotBlank() }
 
-        val requestVariants = listOf(
-            // Current backend contract.
-            mapOf(
-                "userId" to clientIdString,
-                "name" to clientIdString
-            ),
-            // Some installations rely on client's display name instead of id.
-            normalizedClientName?.let {
-                mapOf(
-                    "userId" to clientIdString,
-                    "name" to it
-                )
-            },
-            // Some backends ignore/forbid name filter and require only userId.
-            mapOf(
-                "userId" to clientIdString
-            ),
-            // Legacy fallback.
-            mapOf(
-                "clientId" to clientIdString
-            )
-        ).filterNotNull()
+        val identityVariants = buildList {
+            add(mapOf("userId" to clientIdString, "name" to clientIdString))
+            if (normalizedClientName != null && normalizedClientName != clientIdString) {
+                add(mapOf("userId" to clientIdString, "name" to normalizedClientName))
+            }
+            add(mapOf("userId" to clientIdString))
+            add(mapOf("clientId" to clientIdString))
+        }
 
         var lastNonBlankBody: String? = null
         var lastFailure: IllegalStateException? = null
 
-        for ((index, params) in requestVariants.withIndex()) {
+        for ((index, identityParams) in identityVariants.withIndex()) {
             for ((retryIndex, retryDelayMs) in historyRetryDelaysMs.withIndex()) {
                 if (retryDelayMs > 0L) {
                     delay(retryDelayMs)
@@ -247,7 +268,11 @@ class VoxysApiClient(
                 val response = httpClient.get("$apiBaseUrl/api/widget/history") {
                     parameter("projectName", config.projectName)
                     parameter("count", count)
-                    params.forEach { (key, value) ->
+                    beforeCursor
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { parameter("id", it) }
+                    identityParams.forEach { (key, value) ->
                         parameter(key, value)
                     }
                 }
@@ -291,7 +316,7 @@ class VoxysApiClient(
                 if (bodyText.isBlank()) {
                     Log.d(
                         "VoxysHttp",
-                        "History variant ${index + 1}/${requestVariants.size} returned empty body. url=$requestUrl"
+                        "History variant ${index + 1}/${identityVariants.size} returned empty body. url=$requestUrl"
                     )
                     break
                 }

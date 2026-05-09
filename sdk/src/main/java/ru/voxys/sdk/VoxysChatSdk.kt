@@ -7,6 +7,9 @@ class VoxysChatSdk(
     private val config: VoxysConfig = VoxysConfig()
 ) {
 
+    /** Текущий размер страницы истории из [VoxysConfig.historyPageSize] (одна точка настройки). */
+    val historyPageSize: Int get() = config.historyPageSize
+
     private val apiClient = VoxysApiClient(config)
 
     private var signalRClient: VoxysSignalRClient? = null
@@ -46,7 +49,13 @@ class VoxysChatSdk(
         }
     }
 
-    suspend fun loadHistory(): List<ChatMessageDto> {
+    suspend fun loadHistory(): List<ChatMessageDto> = loadHistoryPage(beforeCursor = null)
+
+    /**
+     * Страница истории: **GET** с query `projectName`, `count`, опционально `id` (курсор: числовой messageId или UUID `id` сообщения).
+     * На `sdk.voxys.ru` метод истории не принимает POST (405).
+     */
+    suspend fun loadHistoryPage(beforeCursor: String? = null, pageSize: Int? = null): List<ChatMessageDto> {
         val client = requireNotNull(currentClient) {
             "Client is not registered. Call register() first."
         }
@@ -55,7 +64,9 @@ class VoxysChatSdk(
             apiClient.setSessionBearerToken(client.token ?: config.bearerToken)
             apiClient.getHistory(
                 clientId = client.id,
-                clientName = client.name
+                clientName = client.name,
+                pageSize = pageSize,
+                beforeCursor = beforeCursor
             )
         }
     }
@@ -68,6 +79,18 @@ class VoxysChatSdk(
         return withContext(Dispatchers.IO) {
             apiClient.setSessionBearerToken(client.token ?: config.bearerToken)
             apiClient.sendTextMessage(client, text)
+        }
+    }
+
+    suspend fun markMessagesRead(messageIds: List<String>) {
+        val client = requireNotNull(currentClient) {
+            "Client is not registered. Call register() first."
+        }
+        if (messageIds.isEmpty()) return
+
+        withContext(Dispatchers.IO) {
+            apiClient.setSessionBearerToken(client.token ?: config.bearerToken)
+            apiClient.markMessagesRead(client.id, messageIds)
         }
     }
 
